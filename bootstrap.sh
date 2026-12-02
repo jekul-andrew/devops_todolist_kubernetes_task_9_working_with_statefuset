@@ -2,6 +2,17 @@
 
 set -e
 
+# Run this script from the project root.
+kind_cluster_names="$(kind get clusters)"
+
+if ! printf '%s\n' "$kind_cluster_names" | grep -Fxq 'kind'; then
+    kind create cluster --name kind --config cluster.yml --wait 120s
+fi
+
+kubectl config use-context kind-kind
+kubectl cluster-info
+kubectl wait --for=condition=Ready nodes --all --timeout=120s
+
 # ---------- Namespaces
 kubectl apply -f ./.infrastructure/st-namespace.yml
 kubectl apply -f ./.infrastructure/namespace.yml
@@ -13,6 +24,7 @@ kubectl apply -f ./.infrastructure/st-secret.yml
 kubectl apply -f ./.infrastructure/st-configMap.yml
 kubectl apply -f ./.infrastructure/statefulSet.yml
 
+kubectl rollout status statefulset/mysql -n mysql --timeout=300s
 
 
 # ---------- Application

@@ -12,7 +12,7 @@ The deployment uses:
 - MySQL Pods: `mysql-0`, `mysql-1`, and `mysql-2`
 - Database name: `tododb`
 - Django ToDo namespace: `todoapp`
-- Django ToDo image: `zhekul/todoapp:3.5.0`, published on Docker Hub
+- Django ToDo image: `zhekul/todoapp:3.5.1`, published on Docker Hub
 - Browser URL: http://localhost:30007/
 
 Django connects specifically to `mysql-0` through:
@@ -27,20 +27,20 @@ The StatefulSet creates three MySQL instances with separate persistent volumes. 
 
 All manifests below are located in `.infrastructure/`.
 
-| File | Purpose |
-| --- | --- |
-| `st-namespace.yml` | Creates the `mysql` namespace. |
-| `st-secret.yml` | Creates the `mysql-secrets` Secret containing `MYSQL_ROOT_PASSWORD`, `MYSQL_USER`, and `MYSQL_PASSWORD`. |
-| `st-configMap.yml` | Creates `mysql-config`. Its `init.sql` grants the application user privileges on `tododb`. The SQL file is mounted into `/docker-entrypoint-initdb.d`. |
-| `st-service.yml` | Creates the headless Service `mysql`, with `clusterIP: None` and port `3306`, providing stable DNS names for the MySQL Pods. |
+| File | Purpose                                                                                                                                                   |
+| --- |-----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `st-namespace.yml` | Creates the `mysql` namespace.                                                                                                                            |
+| `st-secret.yml` | Creates the `mysql-secrets` Secret containing `MYSQL_ROOT_PASSWORD`, `MYSQL_USER`, and `MYSQL_PASSWORD`.                                                  |
+| `st-configMap.yml` | Creates `mysql-config`. Its `init.sql` grants the application user privileges on `tododb`. The SQL file is mounted into `/docker-entrypoint-initdb.d`.    |
+| `st-service.yml` | Creates the headless Service `mysql`, with `clusterIP: None` and port `3306`, providing stable DNS names for the MySQL Pods.                              |
 | `statefulSet.yml` | Creates three MySQL Pods, reads credentials from `mysql-secrets`, sets `MYSQL_DATABASE=tododb`, and configures probes, resources, and persistent storage. |
-| `namespace.yml` | Creates the `todoapp` namespace. |
-| `secret.yml` | Creates `app-secret` in `todoapp`, supplying Django with `SECRET_KEY`, `NAME`, `USER`, `PASSWORD`, and `HOST`. |
-| `configMap.yml` | Supplies `PYTHONUNBUFFERED` through `app-config`. |
-| `deployment.yml` | Runs `zhekul/todoapp:3.5.0`, passes environment variables to Django, and configures probes and mounts. |
-| `clusterIp.yml` | Creates the internal application Service `todoapp-service`: port `80` forwards to container port `8080`. |
-| `nodeport.yml` | Creates `todoapp-nodeport`, exposing the application through NodePort `30007`. |
-| `pv.yml` and `pvc.yml` | Provide the existing application volume mounted at `/app/data`. This is separate from MySQL storage. |
+| `namespace.yml` | Creates the `todoapp` namespace.                                                                                                                          |
+| `secret.yml` | Creates `app-secret` in `todoapp`, supplying Django with `SECRET_KEY`, `NAME`, `USER`, `PASSWORD`, and `HOST`.                                            |
+| `configMap.yml` | Supplies `PYTHONUNBUFFERED` through `app-config`.                                                                                                         |
+| `deployment.yml` | Runs `zhekul/todoapp:3.5.1`, passes environment variables to Django, and configures probes and mounts.                                                    |
+| `clusterIp.yml` | Creates the internal application Service `todoapp-service`: port `80` forwards to container port `8080`.                                                  |
+| `nodeport.yml` | Creates `todoapp-nodeport`, exposing the application through NodePort `30007`.                                                                            |
+| `pv.yml` and `pvc.yml` | Provide the existing application volume mounted at `/app/data`. This is separate from MySQL storage.                                                      |
 
 The MySQL StatefulSet configures the following resources **per Pod**:
 
@@ -83,20 +83,24 @@ Initialization scripts and initial credentials are applied when MySQL initialize
 
 Run commands from the project root. Docker, `kind`, and `kubectl` must be available.
 
-If the intended cluster does not already exist, create it using the repository configuration:
+The bootstrap script checks whether a kind cluster named `kind` exists. If it is missing, the script creates it from `cluster.yml` using `--wait 120s`. If the cluster already exists, it is reused without changing its configuration.
+
+The script then selects the `kind-kind` context, checks access to the Kubernetes API, and waits for all nodes to become `Ready` before applying resources. Reusing an existing cluster does not prove that it was created from the current `cluster.yml`.
+
+To inspect the available clusters and contexts before deployment:
 
 ```bash
-kind create cluster --config cluster.yml
+kind get clusters
+kubectl config get-contexts
 ```
 
-Check the selected context and node readiness:
+If the `kind` cluster exists but its context is missing, restore its kubeconfig before running the script:
 
 ```bash
-kubectl config current-context
-kubectl get nodes
+kind export kubeconfig --name kind
 ```
 
-All nodes should be `Ready`. The cluster must have working persistent volume provisioning for the MySQL PVCs. The supplied `cluster.yml` includes the port mapping required for browser access on port `30007`.
+The cluster must have working persistent volume provisioning for the MySQL PVCs. The supplied `cluster.yml` includes the port mapping required for browser access on port `30007`.
 
 Namespaces are declared in the manifests. There is no need to change the default namespace; validation commands explicitly use `-n mysql` or `-n todoapp`.
 
@@ -115,17 +119,33 @@ The current script contains:
 
 set -e
 
+# Run this script from the project root.
+kind_cluster_names="$(kind get clusters)"
+
+if ! printf '%s\n' "$kind_cluster_names" | grep -Fxq 'kind'; then
+    kind create cluster --name kind --config cluster.yml --wait 120s
+fi
+
+kubectl config use-context kind-kind
+kubectl cluster-info
+kubectl wait --for=condition=Ready nodes --all --timeout=120s
+
 # ---------- Namespaces
 kubectl apply -f ./.infrastructure/st-namespace.yml
 kubectl apply -f ./.infrastructure/namespace.yml
 
 # ---------- Mysql
+
 kubectl apply -f ./.infrastructure/st-service.yml
 kubectl apply -f ./.infrastructure/st-secret.yml
 kubectl apply -f ./.infrastructure/st-configMap.yml
 kubectl apply -f ./.infrastructure/statefulSet.yml
 
+kubectl rollout status statefulset/mysql -n mysql --timeout=300s
+
+
 # ---------- Application
+
 kubectl apply -f ./.infrastructure/configMap.yml
 kubectl apply -f ./.infrastructure/secret.yml
 
@@ -139,15 +159,11 @@ kubectl apply -f ./.infrastructure/pvc.yml
 kubectl apply -f ./.infrastructure/deployment.yml
 ```
 
-The script submits the MySQL resources before the application resources. It does not wait for MySQL readiness before submitting the Deployment. On a fresh cluster, the application may initially fail its migration command while MySQL is starting; Kubernetes will restart the container.
+After preparing the cluster and namespaces, the script applies the MySQL resources and waits for the StatefulSet rollout to complete using `kubectl rollout status statefulset/mysql -n mysql --timeout=300s`. Only then does it apply the Django application resources. No manual insertion of this readiness check is required.
 
-For a controlled first deployment, execute the script's commands manually in the same order and insert this check immediately after applying `statefulSet.yml`, before continuing with the application section:
+Because the script uses `set -e`, a failed command or readiness timeout stops deployment before later commands run. Inspect the Pods and events, resolve the cause, and rerun the script. After the script finishes, use the application rollout check in Section 7 to confirm that Django is ready.
 
-```bash
-kubectl rollout status statefulset/mysql -n mysql --timeout=300s
-```
-
-If readiness times out, inspect the Pods and events before proceeding. HPA deployment is currently commented out in the script.
+HPA deployment is currently commented out in the script.
 
 ## 6. Validate MySQL
 
